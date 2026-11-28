@@ -1,5 +1,7 @@
 import email.message
+import os
 import sys
+import tempfile
 import threading
 import unittest
 import urllib.error
@@ -98,7 +100,8 @@ class RelayTest(unittest.TestCase):
             status, _, body = self.get("/r/bakamh.com/manga/x/?a=1")
             self.assertEqual((status, body), (200, b"<html>page</html>"))
         self.assertEqual(self.solves, ["bakamh.com"])
-        method, url, sent, _ = self.site.calls[0]
+        # calls[0] went out plain and was challenged; calls[1] is the resend with the clearance.
+        method, url, sent, _ = self.site.calls[1]
         self.assertEqual(url, "https://bakamh.com/manga/x/?a=1")
         self.assertEqual(sent["user-agent"], "Firefox/152")
 
@@ -249,7 +252,6 @@ class RelayTest(unittest.TestCase):
         self.assertTrue(r.allows("exact.org"))
         self.assertFalse(r.allows("other.org"))
         self.assertTrue(rules("*").allows("anything.example"))
-        self.assertEqual(r.exact(), {"exact.org"})
 
     def test_always_refuses_the_local_network(self):
         everything = rules("*", addresses={"nas.example.com": {"192.168.0.10"}, "site.example.com": {"104.16.0.1"}})
@@ -340,7 +342,7 @@ class RelayTest(unittest.TestCase):
         r = rules("a?c.example.com", "b[x].example.com")
         self.assertFalse(r.allows("abc.example.com"))
         self.assertTrue(r.allows("a?c.example.com") is False)
-        self.assertEqual(r.exact(), {"a?c.example.com", "b[x].example.com"})
+        self.assertFalse(r.allows("bx.example.com"))
 
     def test_keeps_the_most_recently_used_hosts_and_skips_junk(self):
         import os
@@ -504,6 +506,146 @@ class RelayTest(unittest.TestCase):
             server.shutdown()
             server.server_close()
         self.assertEqual(self.solves, ["bakamh.com", "www.bakamh.com"])
+
+    def test_sends_without_a_clearance_first_and_never_opens_trawl_when_it_passes(self):
+        def open_site(method, url, sent, body):
+            self.site.calls.append((method, url, dict(sent), body))
+            return 200, headers(content_type="text/html"), b"<html>page</html>"
+
+        upkeep_dir = tempfile.TemporaryDirectory()
+        upkeep = relay.Upkeep(os.path.join(upkeep_dir.name, "c.json"), self.clearances, 7, 30, sender=open_site)
+        handler = relay.make_handler("secret", rules("bakamh.com"), self.clearances, open_site, upkeep=upkeep)
+        server = relay.Server(("127.0.0.1", 0), handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            url = f"http://127.0.0.1:{server.server_address[1]}/r/bakamh.com/"
+            for _ in range(2):
+                request = urllib.request.Request(url, headers={"X-Relay-Token": "secret"})
+                self.assertEqual(urllib.request.urlopen(request, timeout=5).status, 200)
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertEqual(self.solves, [])
+        self.assertNotIn("user-agent", self.site.calls[0][2])
+        self.assertNotIn("cookie", self.site.calls[0][2])
+        # Used, so it is on the list of hosts the background looks at, but it has no clearance.
+        self.assertIn("bakamh.com", upkeep.last_used)
+        self.now = [upkeep.last_used["bakamh.com"] + 7200]
+        upkeep.clock = lambda: self.now[0]
+        upkeep.tick()
+        self.assertEqual(self.solves, [])
+        upkeep_dir.cleanup()
+
+    def test_renews_and_resends_when_a_request_without_a_clearance_is_challenged(self):
+        status, _, body = self.get("/r/bakamh.com/")
+        self.assertEqual((status, body), (200, b"<html>page</html>"))
+        self.assertEqual(self.solves, ["bakamh.com"])
+        self.assertEqual(len(self.site.calls), 2)
+        self.assertNotIn("cookie", self.site.calls[0][2])
+        self.assertEqual(self.site.calls[1][2]["cookie"], "cf_clearance=key-1")
+
+    def test_needs_clearance_only_when_a_plain_request_is_challenged(self):
+        self.assertTrue(relay.needs_clearance("bakamh.com", self.site))
+        self.assertFalse(relay.needs_clearance("bakamh.com", lambda *args: (200, headers(), b"")))
+
+        def down(*args):
+            raise OSError("site down")
+
+        self.assertFalse(relay.needs_clearance("bakamh.com", down))
+
+    def test_converts_curl_cffi_headers_keeping_repeats_and_dropping_the_encoding(self):
+        message = relay.cffi_headers([
+            ("Set-Cookie", "a=1; path=/"), ("Vary", "Accept"), ("Set-Cookie", "b=2"), ("Vary", "Cookie"),
+            ("Content-Encoding", "br"), ("Content-Type", "text/html"),
+        ])
+        self.assertEqual(message.get_all("Set-Cookie"), ["a=1; path=/", "b=2"])
+        self.assertEqual(message.get_all("Vary"), ["Accept", "Cookie"])
+        self.assertIsNone(message.get("Content-Encoding"))
+        self.assertEqual(message.get("content-type"), "text/html")
+
+    def test_sends_with_curl_cffi_when_it_is_installed(self):
+        calls = []
+
+        class Response:
+            status_code = 200
+            headers = type("H", (), {"multi_items": lambda self: [("Set-Cookie", "a=1"), ("Set-Cookie", "b=2"), ("Content-Encoding", "gzip"), ("X-Empty", None)]})()
+
+            def iter_content(self):
+                return iter([b"deco", b"ded"])
+
+            def close(self):
+                calls.append("closed")
+
+        fake = type("Requests", (), {"request": staticmethod(lambda *args, **kwargs: (calls.append((args, kwargs)), Response())[1])})
+        real = relay.cffi_requests
+        relay.cffi_requests = fake
+        try:
+            status, response_headers, body = relay.send("GET", "https://bakamh.com/x", {"cookie": "a=1"}, None)
+        finally:
+            relay.cffi_requests = real
+        self.assertEqual((status, body), (200, b"decoded"))
+        self.assertEqual(response_headers.get_all("Set-Cookie"), ["a=1", "b=2"])
+        self.assertIsNone(response_headers.get("Content-Encoding"))
+        self.assertIsNone(response_headers.get("X-Empty"))
+        self.assertEqual(calls[1], "closed")
+        args, kwargs = calls[0]
+        self.assertEqual(args, ("GET", "https://bakamh.com/x"))
+        self.assertEqual(
+            (kwargs["impersonate"], kwargs["allow_redirects"], kwargs["verify"], kwargs["timeout"]),
+            ("chrome", False, True, relay.SITE_TIMEOUT),
+        )
+        self.assertTrue(kwargs["stream"])
+
+    def test_stops_reading_an_answer_past_the_size_limit(self):
+        closed = []
+
+        class Response:
+            status_code = 200
+            headers = {}
+
+            def iter_content(self):
+                return iter([b"x" * 1024] * 8)
+
+            def close(self):
+                closed.append(True)
+
+        fake = type("Requests", (), {"request": staticmethod(lambda *args, **kwargs: Response())})
+        real, limit = relay.cffi_requests, relay.MAX_RESPONSE
+        relay.cffi_requests, relay.MAX_RESPONSE = fake, 4096
+        try:
+            with self.assertRaises(RuntimeError):
+                relay.send("GET", "https://bakamh.com/bomb", {}, None)
+        finally:
+            relay.cffi_requests, relay.MAX_RESPONSE = real, limit
+        self.assertEqual(closed, [True])
+
+    def test_warm_up_opens_trawl_only_for_listed_hosts_that_still_challenge(self):
+        # The `allows` main() gives the warm-up: on the list, and a plain request is challenged.
+        site = Site()
+        r = rules("bakamh.com", "18mh.org")
+        passing = {"18mh.org"}
+
+        def sender(method, url, sent, body):
+            if url.split("/")[2] in passing:
+                return 200, headers(), b""
+            return site(method, url, sent, body)
+
+        allows = lambda host: r.allows(host) and relay.needs_clearance(host, sender)
+        solved = []
+        clearances = relay.Clearances("http://trawl", lambda host: (solved.append(host), ("k", "UA"))[1])
+        clearances.warm_up(["bakamh.com", "18mh.org", "other.example.com"], trawl_ready=lambda: True, allows=allows)
+        self.assertEqual(solved, ["bakamh.com"])
+
+    def test_falls_back_to_urllib_without_curl_cffi(self):
+        used = []
+        real_cffi, real_urllib = relay.cffi_requests, relay.send_with_urllib
+        relay.cffi_requests = None
+        relay.send_with_urllib = lambda *args: (used.append(args), (200, headers(), b""))[1]
+        try:
+            relay.send("GET", "https://bakamh.com/", {}, None)
+        finally:
+            relay.cffi_requests, relay.send_with_urllib = real_cffi, real_urllib
+        self.assertEqual(len(used), 1)
 
     def test_refuses_to_start_without_a_host_list_or_token(self):
         import os

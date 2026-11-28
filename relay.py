@@ -1,9 +1,12 @@
 """Cloudflare relay for Aidoku sources.
 
-Forwards requests to sites behind a Cloudflare challenge, carrying a clearance that TRAWL
-(https://github.com/germondai/trawl) earned once. The phone never meets the challenge, and
-TRAWL opens a browser only when there is no clearance yet, the site refuses it, or a host the
-reader uses is about to reach the age at which its site refused one before.
+Forwards requests to sites behind a Cloudflare challenge. Requests go out with Chrome's TLS
+fingerprint (curl_cffi, when installed), which some sites accept with no verification at all.
+A request is sent as it is first; only when the site answers with a challenge does the relay carry
+a clearance that TRAWL (https://github.com/germondai/trawl) earned once. The phone never meets the
+challenge, and TRAWL opens a browser only when a site challenges a request that has no clearance
+or one it refuses, or when a host that needed a clearance before is about to reach the age at
+which its site refused one.
 
     GET POST HEAD PUT PATCH DELETE OPTIONS /r/<host>/<path>?<query>  ->  https://<host>/<path>?<query>
 
@@ -34,10 +37,17 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from email.message import Message
+
+try:
+    from curl_cffi import requests as cffi_requests
+except Exception:  # noqa: BLE001 - not installed, or it does not load here: urllib is used
+    cffi_requests = None
 
 # Request headers not passed on to the site: connection-level ones, the relay's own password,
-# and the user agent, which is replaced by the one the clearance was issued for. Accept-Encoding
-# is dropped so the site answers uncompressed and lengths stay simple. Everything else goes.
+# and the user agent, which is replaced by the one the clearance was issued for (with none, the
+# sender's own: Chrome's under curl_cffi). Accept-Encoding is dropped: the sender picks its own and
+# decodes the body, and lengths are recomputed. Everything else goes.
 DROPPED_REQUEST_HEADERS = {
     "host", "user-agent", "x-relay-token", "accept-encoding", "content-length", "connection",
     "keep-alive", "proxy-authorization", "proxy-connection", "te", "trailer", "transfer-encoding",
@@ -53,6 +63,9 @@ DROPPED_RESPONSE_HEADERS = {
     "date", "server",
 }
 MAX_BODY = 1 << 20
+# The most a site's answer may come to after decoding (curl_cffi path). A small compressed body
+# can decode to gigabytes; past this the read stops and the app gets a 502.
+MAX_RESPONSE = 64 << 20
 PLACEHOLDER_TOKEN = "change-me-to-a-long-password"
 SITE_TIMEOUT = 60
 TRAWL_TIMEOUT = 120
@@ -164,18 +177,15 @@ class HostRules:
             return "host is on a local network, not a plain DNS name, or does not resolve"
         return None
 
-    def exact(self):
-        """The patterns that name one host, for the start-up warm-up."""
-        return {p for p in self.patterns if "*" not in p}
-
     def __str__(self):
         return ", ".join(self.patterns)
 
 
 class SeenHosts:
     """Hosts a clearance was obtained for, kept in a file so a restart can warm them up again.
-    With `ALLOWED_HOSTS=*` there is no list of hosts to warm up otherwise. Keeps the `LIMIT` most
-    recently solved; only plain DNS names are kept, so a hand-edited file cannot feed TRAWL junk."""
+    Only hosts that challenged a request are listed, so the start-up warm-up never opens a
+    browser for one that did not. Keeps the `LIMIT` most recently solved; only plain DNS names are
+    kept, so a hand-edited file cannot feed TRAWL junk."""
 
     LIMIT = 50
 
@@ -423,16 +433,60 @@ def with_clearance(headers, clearance):
     return out
 
 
-def send(method, url, headers, body):
-    # Always https with the certificate checked: that is what stops DNS rebinding (a public name
-    # that resolves to a LAN address after `is_internal` looked), since a local service has no
-    # valid certificate for the attacker's name. Do not add an http fallback or turn the check off.
+def cffi_headers(pairs):
+    """curl_cffi's response headers as a `Message` (what `urllib` gives): every value of a repeated
+    header is kept. The body arrives decoded, so `Content-Encoding` is left out."""
+    message = Message()
+    for name, value in pairs:
+        if value is not None and name.lower() != "content-encoding":
+            message[name] = value
+    return message
+
+
+def send_with_curl_cffi(method, url, headers, body):
+    response = cffi_requests.request(
+        method, url, headers=headers, data=body, impersonate="chrome",
+        allow_redirects=False, verify=True, timeout=SITE_TIMEOUT, stream=True,
+    )
+    try:
+        chunks, size = [], 0
+        for chunk in response.iter_content():
+            size += len(chunk)
+            if size > MAX_RESPONSE:
+                raise RuntimeError(f"answer from {url} is larger than {MAX_RESPONSE} bytes")
+            chunks.append(chunk)
+    finally:
+        response.close()
+    pairs = response.headers.multi_items() if hasattr(response.headers, "multi_items") else response.headers.items()
+    return response.status_code, cffi_headers(pairs), b"".join(chunks)
+
+
+def send_with_urllib(method, url, headers, body):
     request = urllib.request.Request(url, data=body, headers=headers, method=method)
     try:
         response = OPENER.open(request, timeout=SITE_TIMEOUT)
         return response.status, response.headers, response.read()
     except urllib.error.HTTPError as error:
         return error.code, error.headers, error.read()
+
+
+def send(method, url, headers, body):
+    # Always https with the certificate checked: that is what stops DNS rebinding (a public name
+    # that resolves to a LAN address after `is_internal` looked), since a local service has no
+    # valid certificate for the attacker's name. Do not add an http fallback or turn the check off.
+    if cffi_requests is not None:
+        return send_with_curl_cffi(method, url, headers, body)
+    return send_with_urllib(method, url, headers, body)
+
+
+def needs_clearance(site, sender=send):
+    """Whether `site` challenges a plain request. A failed request counts as no: the reader's
+    next request finds out, and a start-up warm-up should not open a browser on a guess."""
+    try:
+        status, headers, _ = sender("GET", f"https://{site}/", {}, None)
+    except Exception:  # noqa: BLE001
+        return False
+    return is_challenge(status, headers)
 
 
 class Upkeep:
@@ -711,8 +765,8 @@ def make_handler(token, rules, clearances, sender=send, upkeep=None):
             url = f"https://{host}{path}{query}"
             site = host
             try:
-                if clearances.get(site) is None:
-                    clearances.renew(site, None)
+                # Sent without a clearance first when there is none: a site that takes the
+                # request that way never opens a browser, only a challenge does.
                 used = clearances.get(site)
                 status, site_headers, data = sender(self.command, url, with_clearance(headers, used), body)
                 if is_challenge(status, site_headers):
@@ -801,11 +855,14 @@ def main():
     clearances = Clearances(trawl, on_new=seen.add)
     upkeep = start_upkeep(seen_file, clearances, keep_days, check_minutes, rules.allows)
     handler = make_handler(token, rules, clearances, upkeep=upkeep)
+    log("sending requests with " + ("curl_cffi, Chrome's TLS fingerprint" if cffi_requests else "urllib, no browser fingerprint"))
     log(f"listening on :{port}, TRAWL at {trawl}, hosts {rules}")
     if os.environ.get("WARM_UP", "1") != "0":
-        hosts = list(reversed(seen.hosts)) + sorted(rules.exact())
+        # Only hosts that got a clearance before, and only if they still challenge a plain request.
+        hosts = list(reversed(seen.hosts))
         threading.Thread(
-            target=clearances.warm_up, args=(hosts,), kwargs={"allows": rules.allows}, daemon=True
+            target=clearances.warm_up, args=(hosts,),
+            kwargs={"allows": lambda host: rules.allows(host) and needs_clearance(host)}, daemon=True,
         ).start()
     Server(("0.0.0.0", port), handler).serve_forever()
 

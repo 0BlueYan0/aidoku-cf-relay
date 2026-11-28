@@ -4,7 +4,7 @@
 
 自架的小型轉發伺服器，讓 [Aidoku](https://aidoku.app) 的圖源連得上有 Cloudflare 驗證的網站，App 不會再跳出驗證視窗。
 
-有些網站整站都在 Cloudflare 的驗證後面，App 常常要驗證好幾次才打得開一頁。用了這個轉發伺服器，圖源改把請求送給它。它用真正的瀏覽器（[TRAWL](https://github.com/germondai/trawl)）通過一次驗證、保留驗證結果，之後的每個請求都帶著這個結果轉送給網站。頁面以平常的速度載入，App 完全碰不到驗證。
+有些網站整站都在 Cloudflare 的驗證後面，App 常常要驗證好幾次才打得開一頁。用了這個轉發伺服器，圖源改把請求送給它。它送出請求時用 Chrome 的 TLS 指紋，有些網站因此完全不用驗證。請求一開始照原樣送出，網站回應驗證時，才用真正的瀏覽器（[TRAWL](https://github.com/germondai/trawl)）通過一次驗證、保留驗證結果，之後的每個請求都帶著這個結果轉送給網站。頁面以平常的速度載入，App 完全碰不到驗證。
 
 只有支援它的圖源才能用。圖源要怎麼支援，見[給圖源開發者](#給圖源開發者)。
 
@@ -33,7 +33,7 @@
    docker compose up -d
    ```
 
-用瀏覽器開 `http://<這台電腦的 IP>:8191/health`，看到 `ok` 就是在執行了。每個網站的第一頁要等約 15 秒，讓轉發伺服器通過驗證。它會記住取得過驗證結果的網站，重新啟動後在背景替這些網站再通過一次驗證，每個約 15 秒，這段時間的請求會排隊等候。
+用瀏覽器開 `http://<這台電腦的 IP>:8191/health`，看到 `ok` 就是在執行了。網站接受轉發伺服器照原樣送出的請求時，頁面馬上就開。網站回應驗證的話，第一頁要等約 15 秒，讓轉發伺服器通過驗證。它會記住取得過驗證結果的網站，重新啟動後在背景替其中仍需要驗證的網站再通過一次驗證，每個約 15 秒，這段時間的請求會排隊等候。
 
 ### App 裡的設定
 
@@ -66,7 +66,7 @@
 |---|---|---|
 | `RELAY_TOKEN` | （必填） | 圖源在 `X-Relay-Token` 送來的密碼 |
 | `ALLOWED_HOSTS` | `*` | 允許轉發的網域，以逗號分隔。`*` 代表任意字元，`*.example.com` 涵蓋它的子網域（不含 `example.com` 本身）。家裡區網的位址（IP 位址、`localhost`、沒有點的名稱、`.local`、`.lan`、`.home.arpa` 等，解析不到的網域，以及解析到非公開位址的網域）一律拒絕 |
-| `SEEN_HOSTS_FILE` | `/data/hosts.txt` | 轉發伺服器記住取得過驗證結果的網站（最多 50 個，最近取得驗證結果的優先）的檔案，重新啟動後替它們再通過一次驗證。每個網站多久要重新驗證、最近用過的時間，記在同一個資料夾的 `clearances.json`。compose 把它們放在 `relay-data` volume |
+| `SEEN_HOSTS_FILE` | `/data/hosts.txt` | 轉發伺服器記住取得過驗證結果的網站（最多 50 個，最近取得驗證結果的優先）的檔案，重新啟動後替其中仍會回應驗證的網站再通過一次驗證。每個網站多久要重新驗證、最近用過的時間，記在同一個資料夾的 `clearances.json`。compose 把它們放在 `relay-data` volume |
 | `TRAWL_URL` | `http://trawl:8191` | TRAWL 的位址 |
 | `PORT` | `8080` | 容器內的埠 |
 | `WARM_UP` | `1` | 設 `0` 就不在啟動時先通過驗證 |
@@ -160,9 +160,9 @@ fn site_get(url: &str) -> Result<Request> {
 轉發伺服器會轉送：
 
 - **方法**：GET、POST、HEAD、PUT、PATCH、DELETE、OPTIONS。
-- **請求 header**：全部轉送，除了連線層的 header、`User-Agent`（會被換掉）、`Accept-Encoding`（網站會回未壓縮的內容）與 `X-Relay-Token`。圖源自己的 cookie 會一起送出，`cf_clearance` 會被換掉。
+- **請求 header**：全部轉送，除了連線層的 header、`User-Agent`（會被換掉）、`Accept-Encoding`（轉發伺服器送 Chrome 自己的，並把內容解壓縮）與 `X-Relay-Token`。圖源自己的 cookie 會一起送出，`cf_clearance` 會被換掉。
 - **請求本體**：最多 1 MB，要帶 `Content-Length`。chunked 本體會被拒絕。
-- **回應 header**：全部傳回，除了連線層的 header、`Strict-Transport-Security`、`Alt-Svc`、`Content-Length`（重新計算），以及 `Date` 與 `Server`（轉發伺服器送自己的）。`Set-Cookie` 與 `Location` 會改寫（見第 4 點）。
+- **回應 header**：全部傳回，除了連線層的 header、`Strict-Transport-Security`、`Alt-Svc`、`Content-Length`（重新計算）、`Content-Encoding`（內容已解壓縮），以及 `Date` 與 `Server`（轉發伺服器送自己的）。`Set-Cookie` 與 `Location` 會改寫（見第 4 點）。
 
 ### 3. 處理回應
 
@@ -188,20 +188,21 @@ let html = Html::parse_with_url(&response.get_string()?, url)?;
 
 ### 6. 網域
 
-轉發伺服器預設轉送所有公開網域，讀者不必列清單。仍請在說明裡列出圖源會經轉發送出的網域（包含鏡像），給想限制 `ALLOWED_HOSTS` 的讀者參考。只有在驗證後面的網域才有好處。沒有驗證的網域也能經轉發（只帶 TRAWL 的 `User-Agent`，不帶驗證結果），但直連比較快。
+轉發伺服器預設轉送所有公開網域，讀者不必列清單。仍請在說明裡列出圖源會經轉發送出的網域（包含鏡像），給想限制 `ALLOWED_HOSTS` 的讀者參考。只有在驗證後面的網域才有好處。沒有驗證的網域也能經轉發（用 Chrome 的 TLS 指紋送出，不帶驗證結果），但直連比較快。
 
-完整範例：[aidoku-new-zh-sources](https://github.com/0BlueYan0/aidoku-new-zh-sources) 的 `zh.bakamh2` 與 `zh.18mh`，檔案是 `sources/zh.bakamh2/src/helper.rs` 與 `sources/zh.18mh/src/helper.rs`。
+完整範例：[aidoku-new-zh-sources](https://github.com/0BlueYan0/aidoku-new-zh-sources) 的 `zh.18mh`，檔案是 `sources/zh.18mh/src/helper.rs`。
 
 ## 運作方式
 
 ```text
-圖源 ──> 轉發伺服器 ──（驗證結果＋對應的 User-Agent）──> 網站
-              └─ 還沒有驗證結果，或網站不接受 ──> TRAWL 通過一次驗證（約 15 秒）
+圖源 ──> 轉發伺服器 ──（Chrome 的 TLS 指紋，有驗證結果之後再加上它與對應的 User-Agent）──> 網站
+              └─ 網站回應驗證 ──> TRAWL 通過一次驗證（約 15 秒）
 ```
 
+- 網域還沒有驗證結果時，請求照原樣送出，網站回應驗證才會把這個網域交給 TRAWL，所以接受 Chrome TLS 指紋的網站不會開瀏覽器。轉發伺服器用 [curl_cffi](https://github.com/lexiforest/curl_cffi) 送出（Docker 映像檔已經裝好），沒裝時退回 Python 內建的 HTTP 用戶端，啟動時的紀錄會寫是哪一個。用 curl_cffi 時回應內容是解壓縮後的，所以不會傳回 `Content-Encoding`。
 - 每個網域一份驗證結果，存在記憶體。網站不接受時，該請求會換一次新的。換失敗，或新的也被拒絕時，這個網域暫停 60 秒。TRAWL 沒回應時，解題會等它最多 90 秒。等過一次還是沒回應，之後的解題會直接失敗（`TRAWL is not answering`），直到 TRAWL 恢復或過了 60 秒。
 - 只轉發 `ALLOWED_HOSTS` 允許的網域（預設是所有公開網域），區網內的位址一律不轉發。除了 `/health`，每個請求都要密碼。
-- 取得過驗證結果的網站記在 `SEEN_HOSTS_FILE`，重新啟動後可以在讀者使用前先通過驗證。
+- 取得過驗證結果的網站記在 `SEEN_HOSTS_FILE`，重新啟動後，其中仍會對一般請求回應驗證的網站可以在讀者使用前先通過驗證。
 - 紀錄會記下每個請求的網址（包含搜尋關鍵字），不記錄 cookie 與密碼。
 - 轉發伺服器本身絕不連到區網。TRAWL 的瀏覽器會打開送給它的網站，也會照網站的 script 與轉址走，所以密碼請保密。
 - TRAWL 是另一個專案（AGPL-3.0），在自己的容器裡執行。本專案只透過 HTTP 呼叫它。
@@ -219,7 +220,7 @@ let html = Html::parse_with_url(&response.get_string()?, url)?;
 
 - 還沒學到時間的網站只做第 1 步。讀者在兩次檢查之間遇到作廢，那一頁會慢一次，同時記下時間。
 - 學到的時間與每個網站最近用過的時間存在 `SEEN_HOSTS_FILE` 同一個資料夾的 `clearances.json`，重新啟動後沿用。
-- 重新啟動後背景不會替網站取得驗證結果，那是啟動時先通過驗證（`WARM_UP`）與讀者第一次請求的工作。設 `WARM_UP=0` 時，啟動後就不會開瀏覽器。
+- 重新啟動後背景不會替網站取得驗證結果，那是啟動時先通過驗證（`WARM_UP`）與讀者第一次請求的工作。啟動時先通過驗證與背景只處理取得過驗證結果的網站，從沒回應過驗證的網站不會被它們交給 TRAWL。設 `WARM_UP=0` 時，啟動後就不會開瀏覽器。
 - 背景換新失敗時，這個網站隔 `CHECK_MINUTES` 分鐘再試，讀者的請求不受影響。
 - 超過 `KEEP_WARM_DAYS` 天沒用的網站不再檢查，下次打開時第一頁會慢一次。
 

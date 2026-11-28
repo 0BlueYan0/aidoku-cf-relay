@@ -4,7 +4,7 @@ English | [繁體中文](README.zh-TW.md)
 
 A small self-hosted relay that lets [Aidoku](https://aidoku.app) sources reach sites behind a Cloudflare challenge without the app showing a verification sheet.
 
-Some sites put every page behind Cloudflare's managed challenge, and the app often has to pass it several times before a page opens. With this relay, a source sends its requests to the relay instead. The relay passes the challenge once in a real browser ([TRAWL](https://github.com/germondai/trawl)), keeps the resulting clearance, and forwards every request with it. Pages then load at normal speed and the app never sees the challenge.
+Some sites put every page behind Cloudflare's managed challenge, and the app often has to pass it several times before a page opens. With this relay, a source sends its requests to the relay instead. The relay sends requests with Chrome's TLS fingerprint, which some sites accept with no verification at all. A request is sent as it is first; only when the site answers with a challenge does the relay pass it once in a real browser ([TRAWL](https://github.com/germondai/trawl)), keep the resulting clearance, and forward every request with it. Pages then load at normal speed and the app never sees the challenge.
 
 It only helps sources that support it. See [For source developers](#for-source-developers) for how to add support.
 
@@ -33,7 +33,7 @@ It only helps sources that support it. See [For source developers](#for-source-d
    docker compose up -d
    ```
 
-Open `http://<this computer's IP>:8191/health` in a browser. `ok` means it is running. The first page of each site takes about 15 seconds while the relay passes the challenge. It remembers the sites it got a clearance for and, after a restart, passes their challenge again in the background, about 15 seconds per site; requests made meanwhile wait for it.
+Open `http://<this computer's IP>:8191/health` in a browser. `ok` means it is running. A site that accepts the relay's request as it is opens at once. The first page of a site that challenges it takes about 15 seconds while the relay passes the challenge. The relay remembers the sites it got a clearance for and, after a restart, passes the challenge of those that still need one again in the background, about 15 seconds per site; requests made meanwhile wait for it.
 
 ### In Aidoku
 
@@ -66,7 +66,7 @@ Do not open port 8191 on your router. The relay speaks plain http, so site passw
 |---|---|---|
 | `RELAY_TOKEN` | (required) | Password sent by sources in `X-Relay-Token` |
 | `ALLOWED_HOSTS` | `*` | Hosts the relay forwards to, comma separated. `*` matches any characters: `*.example.com` covers the subdomains (not `example.com` itself). Hosts on your local network (IP addresses, `localhost`, names without a dot, `.local`, `.lan`, `.home.arpa` and the like, names that do not resolve, and names that resolve to an address that is not public) are always refused |
-| `SEEN_HOSTS_FILE` | `/data/hosts.txt` | Where the relay remembers the sites it got a clearance for (up to 50, most recently solved first), to pass their challenge again after a restart. How long each site's clearance lasts and when it was last used go in `clearances.json` in the same folder. Compose keeps them in the `relay-data` volume |
+| `SEEN_HOSTS_FILE` | `/data/hosts.txt` | Where the relay remembers the sites it got a clearance for (up to 50, most recently solved first), to pass the challenge again, for those that still ask for one, after a restart. How long each site's clearance lasts and when it was last used go in `clearances.json` in the same folder. Compose keeps them in the `relay-data` volume |
 | `TRAWL_URL` | `http://trawl:8191` | Where TRAWL runs |
 | `PORT` | `8080` | Port inside the container |
 | `WARM_UP` | `1` | `0` skips getting clearances at start-up |
@@ -160,9 +160,9 @@ Do the same for form posts (`Request::post`) and any other method.
 What the relay passes on:
 
 - **Methods**: GET, POST, HEAD, PUT, PATCH, DELETE, OPTIONS.
-- **Request headers**: all of them, except connection-level ones, `User-Agent` (replaced), `Accept-Encoding` (the site answers uncompressed) and `X-Relay-Token`. Your own cookies go along, with `cf_clearance` replaced.
+- **Request headers**: all of them, except connection-level ones, `User-Agent` (replaced), `Accept-Encoding` (the relay sends Chrome's own and decodes the body) and `X-Relay-Token`. Your own cookies go along, with `cf_clearance` replaced.
 - **Request body**: up to 1 MB, with a `Content-Length`. Chunked bodies are refused.
-- **Response headers**: all of them, except connection-level ones, `Strict-Transport-Security`, `Alt-Svc`, `Content-Length` (recomputed), and `Date` and `Server` (the relay sends its own). `Set-Cookie` and `Location` are rewritten (see 4).
+- **Response headers**: all of them, except connection-level ones, `Strict-Transport-Security`, `Alt-Svc`, `Content-Length` (recomputed), `Content-Encoding` (the body arrives decoded), and `Date` and `Server` (the relay sends its own). `Set-Cookie` and `Location` are rewritten (see 4).
 
 ### 3. Responses
 
@@ -188,20 +188,21 @@ The app fetches covers and page images itself. If they are behind the challenge 
 
 ### 6. Hosts
 
-By default the relay forwards to any public host, so readers do not need a list. List the hosts your source requests through the relay, mirrors included, for readers who restrict `ALLOWED_HOSTS`. Only hosts behind the challenge gain anything. A host without it also works (requests go with TRAWL's user agent and no clearance), but it is faster to leave it direct.
+By default the relay forwards to any public host, so readers do not need a list. List the hosts your source requests through the relay, mirrors included, for readers who restrict `ALLOWED_HOSTS`. Only hosts behind the challenge gain anything. A host without it also works (requests go out with Chrome's TLS fingerprint and no clearance), but it is faster to leave it direct.
 
-A complete example: `zh.bakamh2` and `zh.18mh` in [aidoku-new-zh-sources](https://github.com/0BlueYan0/aidoku-new-zh-sources), files `sources/zh.bakamh2/src/helper.rs` and `sources/zh.18mh/src/helper.rs`.
+A complete example: `zh.18mh` in [aidoku-new-zh-sources](https://github.com/0BlueYan0/aidoku-new-zh-sources), file `sources/zh.18mh/src/helper.rs`.
 
 ## How it works
 
 ```text
-source ──> relay ──(clearance + its user agent)──> site
-             └─ no clearance yet, or the site refuses it ──> TRAWL solves once (~15 s)
+source ──> relay ──(Chrome TLS fingerprint, plus the clearance and its user agent once there is one)──> site
+             └─ the site challenges the request ──> TRAWL solves once (~15 s)
 ```
 
+- A request goes out as it is while the host has no clearance. Only a challenge sends the host to TRAWL, so a site that takes Chrome's TLS fingerprint never opens a browser. The relay sends with [curl_cffi](https://github.com/lexiforest/curl_cffi) (installed in the Docker image) and falls back to Python's own HTTP client when it is not installed; the log says which one at start-up. With curl_cffi the response body is decoded, so `Content-Encoding` is not passed on.
 - One clearance per host, kept in memory. A refused clearance is renewed once per request. When a renewal fails, or a fresh clearance is refused too, the host is paused for 60 seconds. When TRAWL does not answer, a solve waits up to 90 seconds for it; after one such wait times out, solves fail at once (`TRAWL is not answering`) until TRAWL answers again or 60 seconds pass.
 - Only hosts `ALLOWED_HOSTS` allows are forwarded (every public host by default), and never hosts on a local network. Every request needs the password, except `/health`.
-- The sites it got a clearance for are listed in `SEEN_HOSTS_FILE`, so a restart can pass their challenge again before the reader asks.
+- The sites it got a clearance for are listed in `SEEN_HOSTS_FILE`, so a restart can pass the challenge again, for those that still challenge a plain request, before the reader asks.
 - The log records each request's URL (including search terms), never cookies or passwords.
 - The relay itself never connects to a local network. TRAWL's browser opens the sites it is sent to, following their scripts and redirects, so keep the password private.
 - TRAWL is a separate project (AGPL-3.0) running in its own container. This relay only calls it over HTTP.
@@ -219,7 +220,7 @@ Also:
 
 - A site whose time is not known yet only gets step 1. If a reader meets a refusal between two checks, that page is slow once and the time is noted.
 - The learned times and when each site was last used are kept in `clearances.json`, in the same folder as `SEEN_HOSTS_FILE`, and survive a restart.
-- After a restart the background does not get clearances for sites; that is the start-up warm-up (`WARM_UP`) and the reader's first request. With `WARM_UP=0` no browser opens at start-up.
+- After a restart the background does not get clearances for sites; that is the start-up warm-up (`WARM_UP`) and the reader's first request. The warm-up and the background only look at sites that got a clearance before; a site that never challenged a request is never sent to TRAWL by them. With `WARM_UP=0` no browser opens at start-up.
 - When a background renewal fails, that site is tried again after `CHECK_MINUTES` minutes. Readers' requests are not affected.
 - Sites not used for more than `KEEP_WARM_DAYS` days are no longer checked, and their first page is slow once the next time.
 
