@@ -290,6 +290,7 @@ class Clearances:
         self.obtained_at = {}
         self.locks = {}
         self.failed_at = {}
+        self.challenged_urls = {}
         self.guard = threading.Lock()
         # One solve at a time: TRAWL's browser pool is small, and a second solve sent while one
         # runs could be refused (429) and pause that site for the reader.
@@ -302,11 +303,20 @@ class Clearances:
     def get(self, site):
         return self.keys.get(site)
 
+    def probe_url(self, site):
+        """The page TRAWL solves and the upkeep checks: the last one the site challenged, else its
+        home page. miwumh.com challenged only its reader pages on 2026-11-30, so a solve on its
+        home page came back with no clearance and every reader page stayed refused."""
+        return self.challenged_urls.get(site, f"https://{site}/")
+
     def failed(self, site):
         self.failed_at[site] = self.clock()
 
-    def renew(self, site, seen, pause_on_failure=True):
-        """Gets a new clearance unless another request already replaced `seen`."""
+    def renew(self, site, seen, pause_on_failure=True, url=None):
+        """Gets a new clearance unless another request already replaced `seen`. `url` is the
+        page the site just challenged, kept for `probe_url`."""
+        if url:
+            self.challenged_urls[site] = url
         with self.guard:
             lock = self.locks.setdefault(site, threading.Lock())
         with lock:
@@ -386,7 +396,7 @@ class Clearances:
             time.sleep(2)
 
     def _from_trawl(self, site):
-        body = json.dumps({"url": f"https://{site}/", "maxTimeout": 60000}).encode()
+        body = json.dumps({"url": self.probe_url(site), "maxTimeout": 60000}).encode()
         request = urllib.request.Request(
             f"{self.trawl_url}/scrape", body, {"Content-Type": "application/json"}
         )
@@ -450,7 +460,10 @@ def impersonation(headers):
     while the matching pair went through, so the two must agree."""
     agent = next((v for k, v in headers.items() if k.lower() == "user-agent"), "") or ""
     if "Firefox/" in agent:
-        return "firefox"
+        # Pinned: with a clearance TRAWL's Firefox earned, miwumh.com answered 403 five times out
+        # of five to firefox153 and firefox155 (curl_cffi 0.17.0's "firefox") and 200 five times
+        # to firefox135, firefox147 and firefox154 (2026-11-30).
+        return "firefox147"
     if "Safari/" in agent and not re.search(r"Chrome/|Chromium/|CriOS/|Edg/|OPR/", agent):
         return "safari_ios" if re.search(r"iPhone|iPad|iPod", agent) else "safari"
     return "chrome"
@@ -671,7 +684,7 @@ class Upkeep:
         if now - max(self.checked_at.get(site, 0), obtained) < self.check:
             return
         self.checked_at[site] = now
-        status, headers, _ = self.sender("GET", f"https://{site}/", with_clearance({}, current), None)
+        status, headers, _ = self.sender("GET", self.clearances.probe_url(site), with_clearance({}, current), None)
         if is_challenge(status, headers):
             log(f"{site} no longer takes its clearance, renewing it before the reader's next page")
             self.refused(site, current)
@@ -682,7 +695,7 @@ class Upkeep:
                 self.survived(site, now - obtained)
 
     def _check_trial(self, site, now):
-        """Loads the home page with the clearance kept aside at a trial, every tenth of the
+        """Loads `probe_url` with the clearance kept aside at a trial, every tenth of the
         estimate, so the age noted when the site refuses it is off by that much at most."""
         trial = self.trials.get(site)
         if trial is None:
@@ -697,7 +710,7 @@ class Upkeep:
         if now - trial["checked"] < max(60, (self.lifetime(site) or self.MIN_LIFETIME) / 10):
             return
         trial["checked"] = now
-        status, headers, _ = self.sender("GET", f"https://{site}/", with_clearance({}, trial["clearance"]), None)
+        status, headers, _ = self.sender("GET", self.clearances.probe_url(site), with_clearance({}, trial["clearance"]), None)
         if not is_challenge(status, headers):
             self.survived(site, age)
             return
@@ -786,7 +799,8 @@ def make_handler(token, rules, clearances, sender=send, upkeep=None):
                     log(f"challenged on {url}, renewing the clearance")
                     if upkeep:
                         upkeep.refused(site, used)
-                    clearances.renew(site, used)
+                    # TRAWL and the upkeep load the page with a GET, so only a GET page is kept.
+                    clearances.renew(site, used, url=url if self.command in ("GET", "HEAD") else None)
                     status, site_headers, data = sender(
                         self.command, url, with_clearance(headers, clearances.get(site)), body
                     )

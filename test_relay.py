@@ -1,4 +1,5 @@
 import email.message
+import json
 import os
 import sys
 import tempfile
@@ -104,6 +105,39 @@ class RelayTest(unittest.TestCase):
         method, url, sent, _ = self.site.calls[1]
         self.assertEqual(url, "https://bakamh.com/manga/x/?a=1")
         self.assertEqual(sent["user-agent"], "Firefox/152")
+
+    def test_solves_and_checks_the_page_that_was_challenged(self):
+        self.assertEqual(self.clearances.probe_url("bakamh.com"), "https://bakamh.com/")
+        self.get("/r/bakamh.com/manga/x/c-1/")
+        self.assertEqual(self.clearances.probe_url("bakamh.com"), "https://bakamh.com/manga/x/c-1/")
+        self.assertEqual(self.clearances.probe_url("18mh.org"), "https://18mh.org/")
+        self.site.valid = "key-2"
+        self.get("/r/bakamh.com/wp-admin/admin-ajax.php", data=b"action=x")
+        self.assertEqual(self.clearances.probe_url("bakamh.com"), "https://bakamh.com/manga/x/c-1/")
+
+    def test_trawl_is_sent_the_challenged_page(self):
+        sent = []
+
+        class Answer:
+            def __init__(self, body):
+                self.body = body
+
+            def read(self):
+                return self.body
+
+        def urlopen(request, timeout=None):
+            sent.append(json.loads(request.data)["url"])
+            return Answer(json.dumps({"cookies": [{"name": "cf_clearance", "value": "k"}], "userAgent": "Firefox/152"}).encode())
+
+        clearances = relay.Clearances("http://trawl", trawl_ready=lambda: True)
+        real = relay.urllib.request.urlopen
+        relay.urllib.request.urlopen = urlopen
+        try:
+            clearances.renew("bakamh.com", None)
+            clearances.renew("bakamh.com", clearances.get("bakamh.com"), url="https://bakamh.com/manga/x/c-1/")
+        finally:
+            relay.urllib.request.urlopen = real
+        self.assertEqual(sent, ["https://bakamh.com/", "https://bakamh.com/manga/x/c-1/"])
 
     def test_renews_once_when_refused(self):
         self.get("/r/bakamh.com/")
@@ -616,11 +650,11 @@ class RelayTest(unittest.TestCase):
             relay.send("GET", "https://miwumh.com/", {"user-agent": "Mozilla/5.0 (X11; Linux x86_64; rv:152.0) Gecko/20100101 Firefox/152.0"}, None)
         finally:
             relay.cffi_requests = real
-        self.assertEqual(calls[0]["impersonate"], "firefox")
+        self.assertEqual(calls[0]["impersonate"], "firefox147")
 
     def test_picks_the_fingerprint_matching_the_user_agent(self):
         cases = {
-            "Mozilla/5.0 (X11; Linux x86_64; rv:152.0) Gecko/20100101 Firefox/152.0": "firefox",
+            "Mozilla/5.0 (X11; Linux x86_64; rv:152.0) Gecko/20100101 Firefox/152.0": "firefox147",
             "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1": "safari_ios",
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15": "safari",
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36": "chrome",
@@ -802,6 +836,16 @@ class UpkeepTest(unittest.TestCase):
         self.upkeep.tick()
         self.assertEqual(self.solves, ["bakamh.com", "bakamh.com"])
         self.assertEqual(self.upkeep.lifetimes, {"bakamh.com": [3600.0]})
+
+    def test_checks_and_trials_load_the_challenged_page(self):
+        self.clearances.challenged_urls["bakamh.com"] = "https://bakamh.com/manga/x/c-1/"
+        self.start()
+        self.now[0] += 1800
+        self.upkeep.tick()
+        self.assertEqual(self.site.calls[-1][1], "https://bakamh.com/manga/x/c-1/")
+        self.upkeep.trials["bakamh.com"] = {"clearance": self.clearances.get("bakamh.com"), "obtained": self.now[0], "checked": 0}
+        self.upkeep._check_trial("bakamh.com", self.now[0])
+        self.assertEqual(self.site.calls[-1][1], "https://bakamh.com/manga/x/c-1/")
 
     def test_leaves_hosts_alone_after_the_window(self):
         self.upkeep.lifetimes["bakamh.com"] = [1800]
