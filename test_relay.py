@@ -596,6 +596,41 @@ class RelayTest(unittest.TestCase):
         )
         self.assertTrue(kwargs["stream"])
 
+    def test_sends_a_firefox_agent_with_firefox_fingerprint(self):
+        calls = []
+
+        class Response:
+            status_code = 200
+            headers = type("H", (), {"multi_items": lambda self: []})()
+
+            def iter_content(self):
+                return iter([b""])
+
+            def close(self):
+                pass
+
+        fake = type("Requests", (), {"request": staticmethod(lambda *args, **kwargs: (calls.append(kwargs), Response())[1])})
+        real = relay.cffi_requests
+        relay.cffi_requests = fake
+        try:
+            relay.send("GET", "https://miwumh.com/", {"user-agent": "Mozilla/5.0 (X11; Linux x86_64; rv:152.0) Gecko/20100101 Firefox/152.0"}, None)
+        finally:
+            relay.cffi_requests = real
+        self.assertEqual(calls[0]["impersonate"], "firefox")
+
+    def test_picks_the_fingerprint_matching_the_user_agent(self):
+        cases = {
+            "Mozilla/5.0 (X11; Linux x86_64; rv:152.0) Gecko/20100101 Firefox/152.0": "firefox",
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1": "safari_ios",
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15": "safari",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36": "chrome",
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/140.0 Mobile/15E148 Safari/604.1": "chrome",
+        }
+        for agent, expected in cases.items():
+            self.assertEqual(relay.impersonation({"user-agent": agent}), expected, agent)
+            self.assertEqual(relay.impersonation({"User-Agent": agent}), expected, agent)
+        self.assertEqual(relay.impersonation({}), "chrome")
+
     def test_stops_reading_an_answer_past_the_size_limit(self):
         closed = []
 

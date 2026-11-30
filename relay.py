@@ -1,7 +1,8 @@
 """Cloudflare relay for Aidoku sources.
 
-Forwards requests to sites behind a Cloudflare challenge. Requests go out with Chrome's TLS
-fingerprint (curl_cffi, when installed), which some sites accept with no verification at all.
+Forwards requests to sites behind a Cloudflare challenge. Requests go out with a browser's TLS
+fingerprint matching their user agent (curl_cffi, when installed; Chrome's unless the agent is
+Firefox or Safari), which some sites accept with no verification at all.
 A request is sent as it is first; only when the site answers with a challenge does the relay carry
 a clearance that TRAWL (https://github.com/germondai/trawl) earned once. The phone never meets the
 challenge, and TRAWL opens a browser only when a site challenges a request that has no clearance
@@ -443,9 +444,21 @@ def cffi_headers(pairs):
     return message
 
 
+def impersonation(headers):
+    """The curl_cffi browser whose TLS fingerprint matches the user agent being sent. Cloudflare
+    challenged Chrome's fingerprint carrying TRAWL's Firefox user agent (miwumh.com, 2026-11-30)
+    while the matching pair went through, so the two must agree."""
+    agent = next((v for k, v in headers.items() if k.lower() == "user-agent"), "") or ""
+    if "Firefox/" in agent:
+        return "firefox"
+    if "Safari/" in agent and not re.search(r"Chrome/|Chromium/|CriOS/|Edg/|OPR/", agent):
+        return "safari_ios" if re.search(r"iPhone|iPad|iPod", agent) else "safari"
+    return "chrome"
+
+
 def send_with_curl_cffi(method, url, headers, body):
     response = cffi_requests.request(
-        method, url, headers=headers, data=body, impersonate="chrome",
+        method, url, headers=headers, data=body, impersonate=impersonation(headers),
         allow_redirects=False, verify=True, timeout=SITE_TIMEOUT, stream=True,
     )
     try:
@@ -855,7 +868,7 @@ def main():
     clearances = Clearances(trawl, on_new=seen.add)
     upkeep = start_upkeep(seen_file, clearances, keep_days, check_minutes, rules.allows)
     handler = make_handler(token, rules, clearances, upkeep=upkeep)
-    log("sending requests with " + ("curl_cffi, Chrome's TLS fingerprint" if cffi_requests else "urllib, no browser fingerprint"))
+    log("sending requests with " + ("curl_cffi, a browser TLS fingerprint matching the user agent" if cffi_requests else "urllib, no browser fingerprint"))
     log(f"listening on :{port}, TRAWL at {trawl}, hosts {rules}")
     if os.environ.get("WARM_UP", "1") != "0":
         # Only hosts that got a clearance before, and only if they still challenge a plain request.
